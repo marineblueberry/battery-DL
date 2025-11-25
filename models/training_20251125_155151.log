@@ -1,0 +1,24 @@
+2025-11-25 15:51:51,059 - INFO - 成功加载检查点: checkpoints\checkpoint_model_1_epoch_300.pt
+2025-11-25 15:51:51,061 - INFO - 从epoch 300 恢复训练
+2025-11-25 16:00:43,885 - INFO - Epoch [400/500], Loss: 0.0046, Val Loss: 0.0051
+2025-11-25 16:00:43,896 - INFO - 保存检查点到: checkpoints\checkpoint_model_1_epoch_400.pt
+2025-11-25 16:13:13,151 - INFO - Epoch [500/500], Loss: 0.0047, Val Loss: 0.0050
+2025-11-25 16:13:13,159 - INFO - 保存检查点到: checkpoints\checkpoint_model_1_epoch_500.pt
+2025-11-25 16:13:16,499 - INFO - 没有找到模型 2 的检查点，从头开始训练
+2025-11-25 16:17:23,616 - INFO - Epoch [100/500], Loss: 0.0124, Val Loss: 0.0218
+2025-11-25 16:17:23,623 - INFO - 保存检查点到: checkpoints\checkpoint_model_2_epoch_100.pt
+2025-11-25 16:24:51,375 - INFO - Epoch [200/500], Loss: 0.0049, Val Loss: 0.0046
+2025-11-25 16:24:51,383 - INFO - 保存检查点到: checkpoints\checkpoint_model_2_epoch_200.pt
+2025-11-25 16:35:26,120 - INFO - Epoch [300/500], Loss: 0.0046, Val Loss: 0.0050
+2025-11-25 16:35:26,129 - INFO - 保存检查点到: checkpoints\checkpoint_model_2_epoch_300.pt
+2025-11-25 16:43:39,141 - INFO - Epoch [400/500], Loss: 0.0047, Val Loss: 0.0049
+2025-11-25 16:43:39,148 - INFO - 保存检查点到: checkpoints\checkpoint_model_2_epoch_400.pt
+2025-11-25 16:52:20,383 - INFO - Epoch [500/500], Loss: 0.0047, Val Loss: 0.0050
+2025-11-25 16:52:20,390 - INFO - 保存检查点到: checkpoints\checkpoint_model_2_epoch_500.pt
+2025-11-25 16:52:20,445 - INFO - 没有找到模型 3 的检查点，从头开始训练
+2025-11-25 16:56:02,351 - INFO - Epoch [100/500], Loss: 0.0119, Val Loss: 0.0201
+2025-11-25 16:56:02,357 - INFO - 保存检查点到: checkpoints\checkpoint_model_3_epoch_100.pt
+2025-11-25 17:03:27,753 - INFO - Epoch [200/500], Loss: 0.0051, Val Loss: 0.0045
+2025-11-25 17:03:27,761 - INFO - 保存检查点到: checkpoints\checkpoint_model_3_epoch_200.pt
+2025-11-25 18:55:43,124 - INFO - Epoch [300/500], Loss: 0.0048, Val Loss: 0.0050
+2025-11-25 18:55:43,131 - INFO - 保存检查点到: checkpoints\checkpoint_model_3_epoch_300.pt
