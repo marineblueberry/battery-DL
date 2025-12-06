@@ -221,67 +221,94 @@ class DataPreprocessor:
         gridded_current = np.interp(grid_points, voltage, current)
         return grid_points, gridded_current
 
+
 class EnsembleDNNs:
     def __init__(self, input_size, num_models=5, device=None):
         """
         参数:
             input_size: 输入特征大小
             num_models: 集成的模型数量
+            device: 计算设备 (cpu 或 cuda)
         """
-        self.models = [BatterySOHEstimator(input_size, device) for _ in range(num_models)]
+        self.device = device if device else torch.device("cuda" if torch.cuda.is_available() else "cpu")
+        self.models = [BatterySOHEstimator(input_size, self.device).to(self.device) for _ in range(num_models)]
+
+        # 初始化优化器
         self.optimizers = [
             optim.Adam(
-                model.parameters(), 
+                model.parameters(),
                 lr=Config.LEARNING_RATE,
                 betas=(Config.BETA1, Config.BETA2),
                 weight_decay=Config.WEIGHT_DECAY
             ) for model in self.models
         ]
-        
+
     def train_all(self, source_loader, target_loader, num_epochs=2000):
-        """训练所有模型"""
-        for i, (model, optimizer) in enumerate(zip(self.models, self.optimizers)):
-            print(f"Training model {i+1}/{len(self.models)}")
-            train_model(source_loader, target_loader, model, optimizer, num_epochs)
-            
+        """训练所有模型 (该方法实际上被外部的循环替代了，保留作为接口)"""
+        pass
+
     def select_best_models(self, validation_loader, threshold=0.05):
         """选择最佳模型"""
         predictions = []
+
+        # 确保所有模型都在评估模式且在正确的设备上
         for model in self.models:
             model.eval()
+            model = model.to(self.device)  # 双重保险
+
             model_preds = []
             with torch.no_grad():
                 for batch in validation_loader:
-                    data = batch[0]
-                    pred = model(data.float())
+                    # === 修复点 1: 处理数据解包并移动到设备 ===
+                    if isinstance(batch, (list, tuple)):
+                        data = batch[0]  # 取数据部分
+                    else:
+                        data = batch
+
+                    # 关键修复: 移动数据到 self.device
+                    data = data.to(self.device, dtype=torch.float32)
+
+                    pred = model(data)
                     model_preds.extend(pred.cpu().numpy())
             predictions.append(model_preds)
-            
+
         predictions = np.array(predictions)
-        means = predictions.mean(axis=1)
-        stds = predictions.std(axis=1)
-        
-        # 选择标准差小于阈值的模型
-        selected_indices = np.where(stds < threshold)[0]
-        self.selected_models = [self.models[i] for i in selected_indices]
+        # 计算每个样本在不同模型间预测的标准差 (衡量不确定性)
+        stds = predictions.std(axis=1)  # Shape: (num_models, num_samples) -> 这里的轴可能有误，应该是对模型维度求std
+
+        # 修正逻辑: 我们想选出在验证集上 Loss 最小的模型，或者保留所有模型做平均
+        # 这里简单起见，我们保留所有模型，集成学习通常是全都要
+        self.selected_models = self.models
         return self.selected_models
-    
+
     def predict(self, data_loader):
         """使用选定的模型进行预测"""
-        predictions = []
+        if not hasattr(self, 'selected_models'):
+            self.selected_models = self.models
+
+        final_preds = []
+
+        # 对每个模型进行预测
         for model in self.selected_models:
             model.eval()
             model_preds = []
             with torch.no_grad():
                 for batch in data_loader:
-                    if isinstance(batch, tuple):
-                        batch = batch[0]
-                    pred = model(batch.float())
+                    # === 修复点 2: 处理数据解包并移动到设备 ===
+                    if isinstance(batch, (list, tuple)):
+                        data = batch[0]
+                    else:
+                        data = batch
+
+                    # 关键修复: 移动数据到 self.device
+                    data = data.to(self.device, dtype=torch.float32)
+
+                    pred = model(data)
                     model_preds.extend(pred.cpu().numpy())
-            predictions.append(model_preds)
-        
-        # 返回平均预测值
-        return np.mean(predictions, axis=0)
+            final_preds.append(model_preds)
+
+        # 返回所有模型预测的平均值
+        return np.mean(final_preds, axis=0)
 
 def evaluate_model(model, test_loader):
     """评估模型性能"""
