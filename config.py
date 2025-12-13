@@ -7,9 +7,9 @@ class Config:
     # 1. 路径设置 (切换到 NASA)
     # ==============================
     # 源域使用 B0005
-    SOURCE_FILE = './dataset/NASA/B0005.mat'
+    SOURCE_FILE = './dataset/CALCE/CX2_16'
     # 目标域使用 B0006 (或其他)
-    TARGET_FILE = './dataset/NASA/B0006.mat'
+    TARGET_FILE = './dataset/CALCE/CX2_33'
 
     # ... 其他参数保持不变 ...
     # 目录配置 (Trainer需要的路径)

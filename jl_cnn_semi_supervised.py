@@ -54,7 +54,7 @@ class ResNetJLCNN(nn.Module):
     """
     改进后的 JL CNN 模型
     """
-    def __init__(self, input_size, hidden_dim=128, jl_dim=64):
+    def __init__(self, input_size,in_channels=2, hidden_dim=128, jl_dim=64):
         super(ResNetJLCNN, self).__init__()
         
         # === 核心修正点 ===
@@ -62,7 +62,7 @@ class ResNetJLCNN(nn.Module):
         
         # 错误原因：你之前可能写成了 nn.Conv1d(1, input_size, ...)
         # 修正：第二个参数必须是 32，与下面的 self.bn1(32) 对应
-        self.conv1 = nn.Conv1d(1, 32, kernel_size=7, stride=2, padding=3, bias=False)
+        self.conv1 = nn.Conv1d(in_channels, 32, kernel_size=7, stride=2, padding=3, bias=False)
         
         self.bn1 = nn.BatchNorm1d(32)
         self.relu = nn.ReLU(inplace=True)
@@ -518,8 +518,8 @@ def main():
     # 确保此处文件名正确
     try:
         data_dict = data_loader.prepare_data(
-            source_file='./dataset/Dataset#3.xlsx',
-            target_file='./dataset/Dataset#5.xlsx'
+            source_file=config.SOURCE_FILE,  # 使用 config 中的变量
+            target_file=config.TARGET_FILE  # 使用 config 中的变量
         )
         source_loader, target_loader = data_loader.create_data_loaders(data_dict)
     except Exception as e:
@@ -531,15 +531,18 @@ def main():
         sample_batch = next(iter(source_loader))
         # 假设 batch[0] 是 (Batch, Channel, Length)
         sample_input = sample_batch[0]
+        input_channels = sample_input.shape[1]
         input_length = sample_input.shape[-1]
         print(f"检测到输入序列长度: {input_length}")
+        print(f"检测到输入通道数: {input_channels}")  # 这里应该打印 2
     except StopIteration:
         print("错误：DataLoader 为空")
         return
 
     # 3. 初始化改进后的模型 (ResNetJLCNN)
     model = ResNetJLCNN(
-        input_size=input_length, 
+        input_size=input_length,
+        in_channels=input_channels,
         hidden_dim=config.JL_CNN_HIDDEN_DIM, 
         jl_dim=config.JL_PROJECTION_DIM
     )
