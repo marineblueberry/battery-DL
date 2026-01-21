@@ -1,7 +1,0 @@
-2025-11-25 15:23:08,380 - INFO - 没有找到模型 1 的检查点，从头开始训练
-2025-11-25 15:26:09,843 - INFO - Epoch [100/2000], Loss: 0.0108, Val Loss: 0.0156
-2025-11-25 15:26:09,855 - INFO - 保存检查点到: checkpoints\checkpoint_model_1_epoch_100.pt
-2025-11-25 15:31:26,558 - INFO - Epoch [200/2000], Loss: 0.0048, Val Loss: 0.0046
-2025-11-25 15:31:26,566 - INFO - 保存检查点到: checkpoints\checkpoint_model_1_epoch_200.pt
-2025-11-25 15:39:51,145 - INFO - Epoch [300/2000], Loss: 0.0047, Val Loss: 0.0050
-2025-11-25 15:39:51,157 - INFO - 保存检查点到: checkpoints\checkpoint_model_1_epoch_300.pt

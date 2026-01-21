@@ -1,248 +1,228 @@
 import torch
+import torch.nn as nn
 import numpy as np
-from pathlib import Path
-import json
 import logging
+from pathlib import Path
 from datetime import datetime
-import matplotlib.pyplot as plt
+from main import BatterySOHNet  # 假设模型定义在 main.py
+from config import Config
 
 
-class Trainer:
-    def __init__(self, config, model_dir="models"):
+class MeanTeacherTrainer:
+    def __init__(self, config, input_len):
         self.config = config
-        self.device = self._setup_device()
-        self.model_dir = Path(model_dir)
-        self.model_dir.mkdir(exist_ok=True)
+        self.device = torch.device(config.DEVICE)
+        self.input_len = input_len
+        self.logger = logging.getLogger(__name__)
 
-        # 创建检查点目录
+        # 初始化检查点目录
         self.checkpoint_dir = Path(config.CHECKPOINT_DIR)
         self.checkpoint_dir.mkdir(exist_ok=True)
 
-        # 设置日志
-        self._setup_logging()
+        # === 1. 初始化 Student 和 Teacher 模型 ===
+        self.student = BatterySOHNet(input_len, in_channels=config.INPUT_CHANNELS).to(self.device)
+        self.teacher = BatterySOHNet(input_len, in_channels=config.INPUT_CHANNELS).to(self.device)
 
-    def _setup_device(self):
-        """设置并返回计算设备"""
-        device = torch.device(self.config.DEVICE)
-        print(f"使用设备: {device}")
-        return device
+        # 初始化时 Teacher 权重 = Student 权重
+        self.teacher.load_state_dict(self.student.state_dict())
 
-    def _setup_logging(self):
-        """设置日志记录"""
-        log_file = self.model_dir / f"training_{datetime.now().strftime('%Y%m%d_%H%M%S')}.log"
-        logging.basicConfig(
-            level=logging.INFO,
-            format='%(asctime)s - %(levelname)s - %(message)s',
-            handlers=[
-                logging.FileHandler(log_file),
-                logging.StreamHandler()
-            ]
+        # Teacher 不需要梯度 (只通过 EMA 更新)
+        for param in self.teacher.parameters():
+            param.requires_grad = False
+
+        self.optimizer = torch.optim.Adam(
+            self.student.parameters(),
+            lr=config.LEARNING_RATE,
+            weight_decay=config.WEIGHT_DECAY
         )
-        self.logger = logging.getLogger(__name__)
 
-    def save_checkpoint(self, model, optimizer, epoch, train_losses, val_losses, model_index):
-        """保存检查点"""
-        checkpoint = {
-            'epoch': epoch,
-            'model_state_dict': model.state_dict(),
-            'optimizer_state_dict': optimizer.state_dict(),
-            'train_losses': train_losses,
-            'val_losses': val_losses,
-        }
-        path = self.checkpoint_dir / f"checkpoint_model_{model_index}_epoch_{epoch}.pt"
-        torch.save(checkpoint, path)
+        self.global_step = 0
+        self.train_losses = []  # 记录训练损失历史
+        self.sup_losses = []  # 记录监督损失历史
 
-    def load_checkpoint(self, model, optimizer, model_index):
-        """加载最新的检查点"""
-        try:
-            checkpoints = list(self.checkpoint_dir.glob(f"checkpoint_model_{model_index}_*.pt"))
-            if not checkpoints:
-                self.logger.info(f"没有找到模型 {model_index} 的检查点，从头开始训练")
-                return model, 0, [], []
+    def update_ema_variables(self, alpha):
+        """核心：更新 Teacher 权重 (Exponential Moving Average)"""
+        # alpha 是衰减率 (如 0.999)
+        for ema_param, param in zip(self.teacher.parameters(), self.student.parameters()):
+            ema_param.data.mul_(alpha).add_(param.data, alpha=1 - alpha)
 
-            latest_checkpoint = max(checkpoints, key=lambda x: int(str(x).split('_')[-1].split('.')[0]))
-            checkpoint = torch.load(latest_checkpoint)
+    def get_current_consistency_weight(self, epoch):
+        """Ramp-up 策略：计算当前一致性 Loss 的权重"""
+        # Sigmoid 形状的爬升曲线
+        return self.config.CONSISTENCY_WEIGHT * self.sigmoid_rampup(epoch, self.config.CONSISTENCY_RAMPUP)
 
-            model.load_state_dict(checkpoint['model_state_dict'])
-            optimizer.load_state_dict(checkpoint['optimizer_state_dict'])
+    @staticmethod
+    def sigmoid_rampup(current, rampup_length):
+        """从 0 平滑上升到 1"""
+        if rampup_length == 0:
+            return 1.0
+        else:
+            current = np.clip(current, 0.0, rampup_length)
+            phase = 1.0 - current / rampup_length
+            return float(np.exp(-5.0 * phase * phase))
 
-            self.logger.info(f"成功加载检查点: {latest_checkpoint}")
-            return model, checkpoint['epoch'], checkpoint['train_losses'], checkpoint['val_losses']
+    def add_noise(self, x):
+        """数据增强：添加高斯噪声"""
+        noise = torch.randn_like(x) * 0.02  # 2% 的噪声强度
+        return x + noise
 
-        except Exception as e:
-            self.logger.warning(f"加载检查点时出错: {str(e)}，从头开始训练")
-            return model, 0, [], []
+    def physics_loss(self, pred_soh):
+        """
+        物理约束 Loss:
+        1. 边界约束: 0 <= SOH <= 1 (Sigmoid 已保证大部分，但可以强化)
+        2. 单调性约束: SOH 随时间应当非递增 (Penalty for increasing SOH)
+        """
+        loss = 0.0
 
-    def train_model(self, model, source_loader, target_loader, optimizer, model_index):
-        """训练单个模型"""
-        try:
-            model = model.to(self.device)
-            start_epoch = 0
-            train_losses = []
-            val_losses = []
+        # 1. 边界约束 (Boundary Loss)
+        # 惩罚超出 [0, 1] 范围的 (虽然 Sigmoid 限制了，但加上更保险)
+        loss += torch.mean(torch.relu(pred_soh - 1.0) + torch.relu(0.0 - pred_soh))
 
-            if self.config.RESUME_TRAINING:
-                model, start_epoch, train_losses, val_losses = self.load_checkpoint(
-                    model, optimizer, model_index
-                )
+        # 2. 单调性约束 (Monotonicity Loss)
+        # 假设 batch 内的数据是按时间片段采样的，对相邻样本进行约束
+        if pred_soh.shape[0] > 1:
+            # 计算相邻点的差分: SOH[t+1] - SOH[t]
+            diff = pred_soh[1:] - pred_soh[:-1]
+            # 我们希望 diff <= 0。如果 diff > 0 (SOH增加)，则产生惩罚
+            loss += torch.mean(torch.relu(diff))
 
-            best_loss = float('inf')
-            patience = self.config.PATIENCE
-            patience_counter = 0
+        return loss
 
-            for epoch in range(start_epoch, self.config.NUM_EPOCHS):
-                model.train()
-                total_loss = 0
+    def train_epoch(self, source_loader, target_loader, epoch):
+        self.student.train()
+        self.teacher.train()  # Teacher 设为 train 模式主要是为了 BatchNorm 统计数据，但不更新梯度
 
-                # ==========================================
-                # 修改点：使用 batch_target 接收原始数据
-                # ==========================================
-                for (source_data, source_labels), batch_target in zip(source_loader, target_loader):
-                    try:
-                        # 1. 处理 Target 数据解包 (解决 'list' object has no attribute 'to')
-                        if isinstance(batch_target, (list, tuple)):
-                            target_data = batch_target[0]  # 只取数据，忽略标签
-                        else:
-                            target_data = batch_target
-
-                        # 2. 将数据移动到设备
-                        source_data = source_data.to(self.device, dtype=torch.float32)
-                        source_labels = source_labels.to(self.device, dtype=torch.float32)
-                        target_data = target_data.to(self.device, dtype=torch.float32)
-
-                        optimizer.zero_grad()
-
-                        # 3. 前向传播
-                        source_pred = model(source_data)
-
-                        # 源域监督损失
-                        soh_loss = torch.nn.MSELoss()(source_pred, source_labels)
-
-                        # 域适应损失 (MMD)
-                        source_features = model(source_data, extract_features=True)
-                        target_features = model(target_data, extract_features=True)
-                        domain_loss = self._mmd_loss(source_features, target_features)
-
-                        # 总损失
-                        loss = soh_loss + self.config.DOMAIN_LOSS_WEIGHT * domain_loss
-
-                        # 4. 反向传播
-                        loss.backward()
-                        torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
-                        optimizer.step()
-
-                        total_loss += loss.item()
-
-                    except Exception as e:
-                        self.logger.error(f"Batch Error: {str(e)}")
-                        continue
-
-                # 验证
-                val_loss = self._validate(model, source_loader)
-                train_losses.append(total_loss)
-                val_losses.append(val_loss)
-
-                # 打印进度
-                if (epoch + 1) % 10 == 0:  # 每10轮打印一次，避免刷屏
-                    print(f"Model {model_index} | Epoch [{epoch + 1}/{self.config.NUM_EPOCHS}] | "
-                          f"Train Loss: {total_loss:.4f} | Val Loss: {val_loss:.4f}")
-
-                # 早停机制
-                if val_loss < best_loss:
-                    best_loss = val_loss
-                    patience_counter = 0
-                    self._save_model(model, epoch, val_loss)
-                else:
-                    patience_counter += 1
-
-                if patience_counter >= patience and epoch >= self.config.MIN_EPOCHS:
-                    print(f"Early stopping at epoch {epoch}")
-                    break
-
-                # 定期保存检查点
-                if (epoch + 1) % self.config.CHECKPOINT_INTERVAL == 0:
-                    self.save_checkpoint(model, optimizer, epoch + 1, train_losses, val_losses, model_index)
-
-            return train_losses, val_losses
-
-        except Exception as e:
-            self.logger.error(f"训练过程致命错误: {str(e)}")
-            raise
-
-    def _validate(self, model, loader):
-        """验证模型"""
-        model.eval()
         total_loss = 0
-        with torch.no_grad():
-            for batch in loader:
-                if isinstance(batch, (list, tuple)):
-                    data, labels = batch[0], batch[1]
-                else:
-                    continue  # 验证集必须有标签
+        sup_loss_meter = 0
+        unsup_loss_meter = 0
+        phy_loss_meter = 0
 
-                data = data.to(self.device, dtype=torch.float32)
-                labels = labels.to(self.device, dtype=torch.float32)
+        # 获取当前 Epoch 的一致性权重
+        consistency_weight = self.get_current_consistency_weight(epoch)
 
-                pred = model(data)
-                loss = torch.nn.MSELoss()(pred, labels)
-                total_loss += loss.item()
-        return total_loss
+        iter_source = iter(source_loader)
+        iter_target = iter(target_loader)
 
-    def _mmd_loss(self, source_features, target_features):
-        """计算MMD损失"""
-        # 确保特征数量一致，取较小值
-        min_len = min(source_features.size(0), target_features.size(0))
-        s_f = source_features[:min_len]
-        t_f = target_features[:min_len]
+        # 以较长的 DataLoader 为准
+        num_batches = max(len(source_loader), len(target_loader))
 
-        delta = s_f.mean(0) - t_f.mean(0)
-        return torch.sum(delta * delta)
+        for _ in range(num_batches):
+            try:
+                src_data, src_label = next(iter_source)
+            except StopIteration:
+                iter_source = iter(source_loader)
+                src_data, src_label = next(iter_source)
 
-    def _save_model(self, model, epoch, loss):
-        """保存最佳模型"""
-        save_path = self.model_dir / f"best_model_loss_{loss:.4f}.pth"
-        torch.save(model.state_dict(), save_path)
+            try:
+                # 目标域数据 (无标签)
+                tgt_data = next(iter_target)
+                if isinstance(tgt_data, (list, tuple)): tgt_data = tgt_data[0]  # 只要 data
+            except StopIteration:
+                iter_target = iter(target_loader)
+                tgt_data = next(iter_target)
+                if isinstance(tgt_data, (list, tuple)): tgt_data = tgt_data[0]
 
-    def plot_training_history(self, train_losses, val_losses, save_path=None):
-        """绘制训练历史"""
-        plt.figure(figsize=(10, 6))
-        plt.plot(train_losses, label='Training Loss')
-        plt.plot(val_losses, label='Validation Loss')
-        plt.xlabel('Epoch')
-        plt.ylabel('Loss')
-        plt.title('Training History')
-        plt.legend()
-        if save_path:
-            plt.savefig(save_path)
-        plt.close()
+            # 移至 GPU
+            src_data = src_data.to(self.device).float()
+            src_label = src_label.to(self.device).float()
+            tgt_data = tgt_data.to(self.device).float()
 
-    def evaluate_model(self, model, test_loader):
-        """评估模型性能"""
-        model.eval()
-        predictions = []
-        targets = []
+            # === Mean Teacher 核心逻辑 ===
 
-        with torch.no_grad():
-            for batch in test_loader:
-                # 同样处理解包
-                if isinstance(batch, (list, tuple)):
-                    data, target = batch[0], batch[1]
-                else:
-                    continue
+            # 1. 对目标域数据应用两次不同的扰动 (噪声注入)
+            tgt_data_student = self.add_noise(tgt_data)
+            tgt_data_teacher = self.add_noise(tgt_data)
 
-                data = data.to(self.device, dtype=torch.float32)
-                pred = model(data)
+            self.optimizer.zero_grad()
 
-                predictions.extend(pred.cpu().numpy())
-                targets.extend(target.numpy())
+            # 2. Student 前向传播 (源域 + 目标域)
+            student_src_pred = self.student(src_data)
+            student_tgt_pred = self.student(tgt_data_student)
 
-        if len(predictions) == 0: return None
+            # 3. Teacher 前向传播 (仅目标域)
+            with torch.no_grad():
+                teacher_tgt_pred = self.teacher(tgt_data_teacher)
 
-        predictions = np.array(predictions)
-        targets = np.array(targets)
+            # === 计算 Loss ===
 
-        mse = np.mean((predictions - targets) ** 2)
-        mae = np.mean(np.abs(predictions - targets))
-        rmse = np.sqrt(mse)
+            # A. 监督 Loss (仅源域)
+            supervised_loss = nn.MSELoss()(student_src_pred, src_label)
 
-        return {'MSE': mse, 'MAE': mae, 'RMSE': rmse}
+            # B. 一致性 Loss (半监督, 仅目标域)
+            # Student 的预测应趋近于 Teacher 的预测
+            consistency_loss = nn.MSELoss()(student_tgt_pred, teacher_tgt_pred)
+
+            # C. 物理 Loss (源域 + 目标域 Student 预测)
+            phy_loss = self.physics_loss(student_src_pred) + self.physics_loss(student_tgt_pred)
+
+            # D. 总 Loss
+            loss = supervised_loss + \
+                   consistency_weight * consistency_loss + \
+                   self.config.PHYSICS_WEIGHT * phy_loss
+
+            # 反向传播 (仅更新 Student)
+            loss.backward()
+            self.optimizer.step()
+
+            # 4. 更新 Teacher 权重 (EMA)
+            self.update_ema_variables(self.config.EMA_DECAY)
+            self.global_step += 1
+
+            # 记录日志
+            total_loss += loss.item()
+            sup_loss_meter += supervised_loss.item()
+            unsup_loss_meter += consistency_loss.item()
+            phy_loss_meter += phy_loss.item()
+
+        # 保存 epoch 损失历史
+        avg_total_loss = total_loss / num_batches
+        avg_sup_loss = sup_loss_meter / num_batches
+        self.train_losses.append(avg_total_loss)
+        self.sup_losses.append(avg_sup_loss)
+
+        return avg_total_loss, avg_sup_loss
+
+    def save_checkpoint(self, epoch, loss):
+        """保存检查点，包含 Student、Teacher 模型和优化器状态"""
+        try:
+            checkpoint = {
+                'epoch': epoch,
+                'student_state_dict': self.student.state_dict(),
+                'teacher_state_dict': self.teacher.state_dict(),
+                'optimizer_state_dict': self.optimizer.state_dict(),
+                'global_step': self.global_step,
+                'train_losses': self.train_losses,
+                'sup_losses': self.sup_losses,
+                'current_loss': loss
+            }
+
+            # 生成检查点文件名
+            timestamp = datetime.now().strftime('%Y%m%d_%H%M%S')
+            checkpoint_path = self.checkpoint_dir / f"mean_teacher_checkpoint_epoch_{epoch}_{timestamp}.pt"
+
+            # 保存检查点
+            torch.save(checkpoint, checkpoint_path)
+            self.logger.info(f"检查点已保存至: {checkpoint_path}")
+
+        except Exception as e:
+            self.logger.error(f"保存检查点失败: {str(e)}")
+
+    def load_checkpoint(self, checkpoint_path):
+        """加载检查点恢复训练状态"""
+        try:
+            checkpoint = torch.load(checkpoint_path, map_location=self.device)
+
+            self.student.load_state_dict(checkpoint['student_state_dict'])
+            self.teacher.load_state_dict(checkpoint['teacher_state_dict'])
+            self.optimizer.load_state_dict(checkpoint['optimizer_state_dict'])
+
+            self.global_step = checkpoint['global_step']
+            self.train_losses = checkpoint['train_losses']
+            self.sup_losses = checkpoint['sup_losses']
+
+            self.logger.info(f"成功加载检查点: {checkpoint_path}，从 epoch {checkpoint['epoch']} 恢复训练")
+            return checkpoint['epoch'], checkpoint['current_loss']
+
+        except Exception as e:
+            self.logger.error(f"加载检查点失败: {str(e)}")
+            return 0, float('inf')
