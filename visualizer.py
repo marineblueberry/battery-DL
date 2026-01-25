@@ -2,6 +2,9 @@ import matplotlib.pyplot as plt
 import numpy as np
 import seaborn as sns
 from pathlib import Path
+import os
+from sklearn.metrics import mean_squared_error, mean_absolute_error, r2_score
+from sklearn.manifold import TSNE
 import torch
 
 
@@ -9,6 +12,9 @@ class Visualizer:
     def __init__(self, save_dir="visualizations"):
         self.save_dir = Path(save_dir)
         self.save_dir.mkdir(exist_ok=True)
+        plt.rcParams['font.family'] = 'DejaVu Sans'
+        plt.rcParams['font.size'] = 12
+        plt.rcParams['axes.linewidth'] = 1.5
 
     def plot_ensemble_analysis(self, models, input_size, save_name="ensemble_analysis.png"):
         """绘制集成模型分析图，类似论文中的图"""
@@ -71,41 +77,97 @@ class Visualizer:
         ax.set_xlabel('Number of channels per layer')
         ax.set_ylabel('Number of the CNN layer')
 
-    def plot_soh_prediction(self, true_soh, pred_soh, save_name="soh_prediction.png"):
-        """绘制SOH预测结果对比图"""
+    def plot_soh_prediction(self, y_true, y_pred, save_name="prediction.png"):
+        """绘制 SOH 预测对比图 (True vs Predicted)"""
         plt.figure(figsize=(10, 6))
 
-        # 绘制真实值和预测值
-        plt.plot(range(len(true_soh)), true_soh,
-                 label='True SOH', color='blue', linewidth=2)
-        plt.plot(range(len(pred_soh)), pred_soh,
-                 label='Predicted SOH', color='red', linestyle='--', linewidth=2)
+        # 绘制真实值
+        plt.plot(y_true, 'k-', linewidth=2, label='True SOH')
+        # 绘制预测值
+        plt.plot(y_pred, 'r--', linewidth=2, label='Predicted SOH (Ensemble)')
 
-        # 添加图例和标签
-        plt.xlabel('Cycle Number')
-        plt.ylabel('State of Health')
-        plt.title('SOH Prediction Results')
+        # 计算指标
+        mse = mean_squared_error(y_true, y_pred)
+        mae = mean_absolute_error(y_true, y_pred)
+        rmse = np.sqrt(mse)
+        r2 = r2_score(y_true, y_pred)
+
+        title_str = f"SOH Prediction\nRMSE: {rmse:.4f} | MAE: {mae:.4f} | R2: {r2:.4f}"
+        plt.title(title_str)
+        plt.xlabel("Cycle Number (Time Steps)")
+        plt.ylabel("SOH")
         plt.legend()
-        plt.grid(True, alpha=0.3)
+        plt.grid(True, linestyle='--', alpha=0.6)
 
-        # 保存图片
-        plt.savefig(self.save_dir / save_name, dpi=300, bbox_inches='tight')
+        # 保存
+        path = os.path.join(self.save_dir, save_name)
+        plt.savefig(path, dpi=300, bbox_inches='tight')
+        print(f"[Visualizer] 预测结果图已保存至: {path}")
         plt.close()
 
-    def plot_training_curves(self, train_losses, val_losses, save_name="training_curves.png"):
-        """绘制训练过程中的损失曲线"""
-        plt.figure(figsize=(10, 6))
-
-        plt.plot(train_losses, label='Training Loss', color='blue')
-        plt.plot(val_losses, label='Validation Loss', color='red')
-
-        plt.xlabel('Epoch')
-        plt.ylabel('Loss')
-        plt.title('Training History')
+    def plot_training_curves(self, train_losses, sup_losses, save_name="loss_curve.png"):
+        """绘制训练损失曲线"""
+        plt.figure(figsize=(10, 5))
+        plt.plot(train_losses, label='Total Loss')
+        plt.plot(sup_losses, label='Supervised Loss')
+        plt.xlabel("Epoch")
+        plt.ylabel("Loss")
+        plt.title("Training Dynamics")
         plt.legend()
-        plt.grid(True, alpha=0.3)
+        plt.grid(True)
 
-        plt.savefig(self.save_dir / save_name, dpi=300, bbox_inches='tight')
+        path = os.path.join(self.save_dir, save_name)
+        plt.savefig(path)
+        plt.close()
+
+    def plot_tsne(self, source_features, target_features, save_name="tsne_analysis.png"):
+        """
+        绘制 t-SNE 领域分布图
+        source_features: (N, D) numpy array
+        target_features: (M, D) numpy array
+        """
+        print("[Visualizer] 正在计算 t-SNE (可能需要几秒钟)...")
+
+        # 为了速度和清晰度，如果数据量太大，进行随机采样
+        max_samples = 1000
+        if len(source_features) > max_samples:
+            idx = np.random.choice(len(source_features), max_samples, replace=False)
+            source_features = source_features[idx]
+        if len(target_features) > max_samples:
+            idx = np.random.choice(len(target_features), max_samples, replace=False)
+            target_features = target_features[idx]
+
+        # 合并数据
+        features = np.vstack([source_features, target_features])
+        # 创建标签 (0: Source, 1: Target)
+        domain_labels = np.hstack([np.zeros(len(source_features)), np.ones(len(target_features))])
+
+        # 运行 t-SNE
+        tsne = TSNE(n_components=2, random_state=42, perplexity=30, init='pca', learning_rate='auto')
+        embeddings = tsne.fit_transform(features)
+
+        # 绘图
+        plt.figure(figsize=(10, 8))
+
+        # 绘制源域点
+        plt.scatter(embeddings[domain_labels == 0, 0], embeddings[domain_labels == 0, 1],
+                    c='blue', label='Source Domain', alpha=0.6, s=20, edgecolors='w', linewidth=0.5)
+
+        # 绘制目标域点
+        plt.scatter(embeddings[domain_labels == 1, 0], embeddings[domain_labels == 1, 1],
+                    c='red', label='Target Domain', alpha=0.6, s=20, edgecolors='w', linewidth=0.5)
+
+        plt.title("t-SNE Visualization of Feature Distribution")
+        plt.legend(loc='upper right')
+        plt.grid(True, linestyle='--', alpha=0.3)
+
+        # 移除坐标轴刻度，让图更干净
+        plt.xticks([])
+        plt.yticks([])
+
+        path = self.save_dir / save_name
+        plt.savefig(path, dpi=300, bbox_inches='tight')
+        print(f"[Visualizer] t-SNE图已保存至: {path}")
         plt.close()
 
     def plot_method_comparison(self, save_name="method_comparison.png"):

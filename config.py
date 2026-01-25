@@ -6,10 +6,10 @@ class Config:
     MAX_VOLTAGE = 4.2  # V
 
     # 模型参数
-    NUM_MODELS = 5  # 集成模型数量
-    BATCH_SIZE = 16  # 减小批次大小
-    LEARNING_RATE = 0.0001  # 降低学习率
-    NUM_EPOCHS = 2000
+    NUM_MODELS = 1  # 集成模型数量
+    BATCH_SIZE = 64  # 减小批次大小
+    LEARNING_RATE = 0.0005  # 降低学习率
+    NUM_EPOCHS = 200
     MIN_EPOCHS = 500
 
     # 训练参数
@@ -66,9 +66,10 @@ class Config:
     ATTENTION_LAYERS = 2
 
     # === 模型结构参数 ===
-    USE_DUAL_CHANNEL = True  # 开启双通道 (Voltage, IC/dQdV)
+    USE_DUAL_CHANNEL = False  # 开启双通道 (Voltage, IC/dQdV)
     INPUT_CHANNELS = 2 if USE_DUAL_CHANNEL else 1
     USE_ATTENTION = True  # 开启 CBAM 注意力
+    SEQUENCE_LENGTH = 20  # 序列长度，用于滑动窗口切片
 
     # === Mean Teacher 半监督参数 ===
     EMA_DECAY = 0.999  # 教师模型权重的衰减率 (Alpha)
@@ -78,3 +79,26 @@ class Config:
     # === 物理损失参数 ===
     PHYSICS_WEIGHT = 0.5  # 物理损失权重
     Q_MAX = 2.0  # 电池额定容量 (归一化时用到)
+    
+    # === 新增：重构和导数约束参数 ===
+    RECON_LOSS_WEIGHT = 0.1  # 重构损失权重
+    DERIVATIVE_LOSS_WEIGHT = 0.05  # 导数约束权重
+
+    LAMBDA_SUP = 1.0  # (自测时是100，跨域建议降到10~50)
+
+    # 2. 域适应损失 (MMD)：开启！
+    # 这是拉近两个域距离的关键。权重 0.5 比较适中。
+    LAMBDA_MMD = 5
+
+    # 3. 一致性损失 (Consistency)：开启！
+    # 强迫模型对加了噪声的目标域数据输出一致的结果。
+    LAMBDA_CONS = 1.0
+
+    # 4. 物理/导数约束：辅助
+    # 在没有 Label 的情况下，物理约束能防止预测曲线"飞上天"
+    LAMBDA_DERIV = 1.0  # 导数约束（形状控制）
+    LAMBDA_PHY = 1  # 物理单调性（防震荡，给一点点）
+    LAMBDA_RECON = 0.1  # 重构损失（辅助特征提取）
+
+    # 调试模式：打印详细 Loss 组成
+    DEBUG_LOSS_DETAILS = True
