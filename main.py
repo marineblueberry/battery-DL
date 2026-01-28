@@ -157,7 +157,7 @@ def main():
     data_loader = UnifiedDataLoader(config)
 
     # 定义数据路径 (根据你的实际路径修改)
-    source_path = './dataset/NASA'  # 假设这是源域 (NCM)
+    source_path = './dataset/CALCE'  # 假设这是源域 (NCM)
     target_path = './dataset/NASA'  # 假设这是目标域 (LCO/其他) 或者 MIT 数据
 
     # 2.1 加载源域训练数据

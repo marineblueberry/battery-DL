@@ -182,40 +182,59 @@ class UnifiedDataLoader:
     def get_source_loader(self, file_path_or_dir):
         """
         获取源域数据加载器（训练模式）
-        特点：合并所有数据→分布修剪→Shuffle=True→防空Loader的drop_last逻辑
-        :param file_path_or_dir: 源域数据路径/目录
-        :return: DataLoader (shuffle=True)
         """
         print(f"\n[Source] 正在加载源域数据: {file_path_or_dir}")
-        all_results = self._load_smart(file_path_or_dir)
 
-        if not all_results:
-            raise ValueError(f"源域数据加载失败：{file_path_or_dir} 无有效数据")
-
-        # 合并所有电池的特征和标签
         X_list, y_list = [], []
-        for res in all_results:
-            # 读取额定容量（无则默认2.0 Ah，适配多数锂电池场景）
-            c0 = res.get('nominal_capacity', 2.0)
-            feats = self._make_features(res['vis_v'], res['vis_ic'], c0, res.get('vis_q'))
-            X_list.append(feats)
-            y_list.append(res['soh'])
+
+        # ====================================================
+        # [修复] 增加判断：如果是 CALCE，使用专门的分组加载逻辑
+        # ====================================================
+        is_calce = 'calce' in file_path_or_dir.lower() or 'cx' in file_path_or_dir.lower()
+
+        if is_calce and os.path.isdir(file_path_or_dir):
+            print("    -> 识别为 CALCE 数据集，启用分组缝合加载模式...")
+            # 这里的 _load_calce_data_grouped 就是你已经写好的那个成熟逻辑
+            # 我们把它用起来！
+            grouped_data = self._load_calce_data_grouped(file_path_or_dir)
+
+            if not grouped_data:
+                raise ValueError(f"CALCE 数据加载失败：{file_path_or_dir}")
+
+            # 解包数据：{电池ID: (特征, 标签)}
+            for battery_id, (feats, labels) in grouped_data.items():
+                X_list.append(feats)
+                y_list.append(labels)
+                print(f"      + 成功加载组: {battery_id} ({len(feats)} 样本)")
+
+        # ====================================================
+        # [原有逻辑] 其他数据集 (NASA, MIT) 走通用逻辑
+        # ====================================================
+        else:
+            all_results = self._load_smart(file_path_or_dir)
+            if not all_results:
+                raise ValueError(f"源域数据加载失败：{file_path_or_dir} 无有效数据")
+
+            for res in all_results:
+                c0 = res.get('nominal_capacity', 2.0)
+                feats = self._make_features(res['vis_v'], res['vis_ic'], c0, res.get('vis_q'))
+                X_list.append(feats)
+                y_list.append(res['soh'])
+
+        # 后续合并与 DataLoader 构建逻辑保持不变...
+        if not X_list:
+            raise ValueError("未加载到任何数据！")
 
         X_all = np.concatenate(X_list, axis=0)
         y_all = np.concatenate(y_list, axis=0)
 
-        # 执行分布柔和修剪（仅源域训练集）
+        # 执行分布柔和修剪
         X_trim, y_trim = self._trim_distribution(X_all, y_all)
         ds = BatteryDataset(X_trim, y_trim)
 
-        # 核心修复：防止drop_last导致空Loader
         batch_size = self.config.BATCH_SIZE
         use_drop_last = (len(ds) >= batch_size)
 
-        if not use_drop_last:
-            print(f"[Source] 警告: 样本数 ({len(ds)}) < BatchSize ({batch_size})，已自动关闭 drop_last。")
-
-        # 构建DataLoader（训练集必须Shuffle）
         loader = DataLoader(
             ds,
             batch_size=batch_size,

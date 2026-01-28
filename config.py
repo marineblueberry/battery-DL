@@ -90,7 +90,7 @@ class Config:
 
     # 2. 域适应损失 (MMD)：开启！
     # 这是拉近两个域距离的关键。权重 0.5 比较适中。
-    LAMBDA_MMD = 1
+    LAMBDA_MMD = 0.5
 
     # 3. 一致性损失 (Consistency)：开启！
     # 强迫模型对加了噪声的目标域数据输出一致的结果。
@@ -103,7 +103,7 @@ class Config:
     # 'none'    -> Group A: 完全不加导数约束 (Baseline)
     # 'static'  -> Group B: 全局施加导数约束 (传统做法)
     # 'dynamic' -> Group C: 仅在低SOH施加约束 (本文创新点)
-    DERIV_STRATEGY = 'dynamic'
+    DERIV_STRATEGY = 'none'
 
     # 导数损失的权重
     LAMBDA_DERIV = 0.05
