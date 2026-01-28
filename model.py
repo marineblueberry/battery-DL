@@ -68,8 +68,11 @@ class BatterySOHEstimator(nn.Module):
         self.in_channels = 1
         print(f"初始化网络，输入大小: {input_size}, 通道数: {self.in_channels}")
 
-        # === 核心修改 A: 加入输入端的 BatchNorm ===
-        self.input_bn = nn.BatchNorm1d(self.in_channels)
+        # === [移除] Input BN ===
+        # 论文理由：In regression tasks where the target (SOH) is strongly correlated 
+        # with the input amplitude (Capacity), Input BN removes the crucial 
+        # 'global scale' information, degrading performance.
+        # self.input_bn = nn.BatchNorm1d(self.in_channels)  <-- 删除
 
         # === 核心修改 B: 使用 LeakyReLU 替换 ReLU ===
         # 卷积层结构调整
@@ -179,8 +182,10 @@ class BatterySOHEstimator(nn.Module):
             # 3. 数据类型和设备对齐
             x = x.to(dtype=torch.float32, device=self.device)
 
-            # 4. 末端BatchNorm（核心修改）
-            x = self.input_bn(x)
+            # 4. [移除] 输入端的 BatchNorm
+            # 论文理由：在回归任务中，目标(SOH)与输入幅度(容量)强相关，
+            # Input BN 会移除关键的"全局尺度"信息，降低性能。
+            # x = self.input_bn(x)  <-- 删除
 
             # 5. 卷积层前向
             x = self.conv1(x)

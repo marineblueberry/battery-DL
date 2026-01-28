@@ -21,6 +21,68 @@ def set_seed(seed=42):
     if torch.cuda.is_available():
         torch.cuda.manual_seed_all(seed)
 
+class EnsemblePredictor:
+    def __init__(self, general_ckpt, expert_ckpt, input_size, device):
+        self.device = device
+        
+        # 1. 加载通用模型
+        self.model_gen = BatterySOHEstimator(input_size, device).to(device)
+        self.model_gen.load_state_dict(torch.load(general_ckpt, map_location=device)['student_state_dict'])
+        self.model_gen.eval()
+        
+        # 2. 加载专家模型
+        self.model_exp = BatterySOHEstimator(input_size, device).to(device)
+        self.model_exp.load_state_dict(torch.load(expert_ckpt, map_location=device)['student_state_dict'])
+        self.model_exp.eval()
+        
+        print(f"[-] 集成预测器已就绪: General + Expert")
+
+    def predict(self, x):
+        """
+        执行软切换预测（支持批量处理）
+        策略：
+        - Pred > 0.92: 100% 使用通用模型
+        - Pred < 0.82: 100% 使用专家模型
+        - 0.82 <= Pred <= 0.92: 线性过渡 (避免跳变)
+        """
+        with torch.no_grad():
+            # 1. 获取两个模型的原始预测
+            pred_gen = self.model_gen(x)
+            pred_exp = self.model_exp(x)
+            
+            # 转为 CPU numpy 处理逻辑
+            p_gen = pred_gen.cpu().numpy().flatten()
+            p_exp = pred_exp.cpu().numpy().flatten()
+            
+            # 2. 使用通用模型的预测值作为"路由信号" (Router)
+            # 因为通用模型在全局范围更稳，适合用来判断"我们在哪里"
+            router_signals = p_gen
+            
+            # 3. 计算融合权重 alpha (0.0 ~ 1.0)
+            # alpha = 1.0 代表全用 General，0.0 代表全用 Expert
+            upper_bound = 0.92
+            lower_bound = 0.82
+            
+            # 批量计算权重
+            alphas = np.zeros_like(router_signals)
+            for i, router_signal in enumerate(router_signals):
+                if router_signal >= upper_bound:
+                    alphas[i] = 1.0
+                elif router_signal <= lower_bound:
+                    alphas[i] = 0.0
+                else:
+                    # 线性插值
+                    alphas[i] = (router_signal - lower_bound) / (upper_bound - lower_bound)
+            
+            # 4. 融合
+            final_preds = alphas * p_gen + (1 - alphas) * p_exp
+            
+            # 如果输入是单个样本，返回标量；否则返回数组
+            if len(final_preds) == 1:
+                return final_preds[0], alphas[0]
+            else:
+                return final_preds.tolist(), alphas.tolist()
+
 def evaluate_segmented_metrics(y_true, y_pred, name="Battery"):
         """
         分段评估函数：只计算 SOH >= 80% 的部分，并按 5% 区间统计误差
@@ -95,7 +157,7 @@ def main():
     data_loader = UnifiedDataLoader(config)
 
     # 定义数据路径 (根据你的实际路径修改)
-    source_path = './dataset/Dataset#3.xlsx'  # 假设这是源域 (NCM)
+    source_path = './dataset/NASA'  # 假设这是源域 (NCM)
     target_path = './dataset/NASA'  # 假设这是目标域 (LCO/其他) 或者 MIT 数据
 
     # 2.1 加载源域训练数据
@@ -156,17 +218,43 @@ def main():
     accepted_calibrations = 0
     rejected_calibrations = 0
 
+    # 检查是否存在预训练模型，如果存在则使用集成预测器
+    use_ensemble = False
+    general_ckpt = "checkpoints/checkpoint_general_best.pt"
+    expert_ckpt = "checkpoints/checkpoint_expert_best.pt"
+    
+    if os.path.exists(general_ckpt) and os.path.exists(expert_ckpt):
+        print(f"[-] 检测到预训练模型，启用集成预测器...")
+        ensemble = EnsemblePredictor(general_ckpt, expert_ckpt, input_size, device)
+        use_ensemble = True
+    else:
+        print(f"[-] 未检测到预训练模型，使用当前训练模型...")
+        use_ensemble = False
+
     for name, loader in target_test_loaders.items():
         preds = []
         gts = []
+        weights = [] # 记录权重用于可视化
 
         with torch.no_grad():
             for x, y in loader:
                 x = x.to(device).float()
-                # 预测 SOH
-                pred = best_student(x)
-
-                preds.extend(pred.cpu().numpy().flatten())
+                
+                if use_ensemble:
+                    # 使用集成预测器进行批量预测
+                    p, w = ensemble.predict(x)
+                    # 处理返回结果：可能是单个值或列表
+                    if isinstance(p, (list, np.ndarray)):
+                        preds.extend(p)
+                        weights.extend(w)
+                    else:
+                        preds.append(p)
+                        weights.append(w)
+                else:
+                    # 使用当前训练模型预测
+                    pred = best_student(x)
+                    preds.extend(pred.cpu().numpy().flatten())
+                
                 gts.extend(y.numpy().flatten())
 
         preds = np.array(preds)
@@ -290,6 +378,30 @@ def main():
 
         plt.savefig(f"{save_dir}/{name}_pred_final.png", dpi=300, bbox_inches='tight')
         plt.close()
+        
+        # 如果使用集成预测器，绘制权重变化图
+        if use_ensemble:
+            weights = np.array(weights)
+            plt.figure(figsize=(12, 6))
+            ax1 = plt.gca()
+            ax2 = ax1.twinx()
+            
+            ax1.plot(gts, 'k-', label='True SOH', linewidth=2)
+            ax1.plot(final_preds, 'r--', label='Ensemble Pred', linewidth=2)
+            ax2.plot(weights, 'g:', alpha=0.7, label='General Model Weight')
+            
+            ax1.set_ylabel('SOH')
+            ax2.set_ylabel('Weight (1=General, 0=Expert)')
+            ax2.set_ylim(-0.1, 1.1)
+            
+            plt.title(f"{name} Ensemble Prediction (Soft Handoff)")
+            ax1.legend(loc='upper left')
+            ax2.legend(loc='upper right')
+            plt.grid(True)
+            
+            plt.savefig(f"{save_dir}/{name}_ensemble_weights.png", dpi=300, bbox_inches='tight')
+            plt.close()
+        
         evaluate_segmented_metrics(gts, final_preds, name=name)
         # =======================================================
 
@@ -298,6 +410,8 @@ def main():
     print(f"\n[-] 目标域平均 RMSE (最终): {total_rmse_final / count:.4f}")
     print(f"[-] 校准决策统计: {accepted_calibrations} 个接受, {rejected_calibrations} 个拒绝")
     print(f"[-] 校准成功率: {(accepted_calibrations / count * 100):.1f}%")
+    if use_ensemble:
+        print(f"[-] 预测模式: 集成预测器 (General + Expert 模型)")
 
 
 if __name__ == "__main__":

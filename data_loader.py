@@ -4,6 +4,8 @@ from torch.utils.data import Dataset, DataLoader
 from check_data import RobustDataInspector  # 依赖的校验模块
 import scipy.stats as stats
 import os
+import glob
+from collections import defaultdict
 
 
 # ==========================================
@@ -42,76 +44,38 @@ class UnifiedDataLoader:
         self.inspector = RobustDataInspector(root_dir="./dataset")  # 复用数据校验/缓存逻辑
         self.grid_size = getattr(config, 'GRID_SIZE', 200)  # 默认网格数200
 
-    def _make_features(self, vis_v, vis_ic, nominal_capacity):
+    def _make_features(self, vis_v, vis_ic, nominal_capacity, vis_q=None):
         """
-        [数学修正版] 物理感知特征构建：从电压(V)和微分容量(IC)积分还原容量(Q)曲线
-        核心修正：Q = ∫(dQ/dV) dV ≈ cumsum(IC * dV)，保证积分结果的物理量纲正确
-        :param vis_v: 网格化电压序列 (N, 200)
-        :param vis_ic: 网格化微分容量序列 (N, 200)
-        :param nominal_capacity: 电池额定容量（Ah），用于全局归一化
-        :return: 归一化后的容量曲线特征 (N, 1, 200)
+        [终极修复版] 直接使用 check_data 传来的 Q 曲线，除以额定容量。
         """
-        # === 新增：强制对齐长度逻辑 === 
-        target_len = self.grid_size  # 确保是 200 
-        
-        # 内部辅助函数：重采样到固定长度 
-        def resample_row(row_data, t_len): 
-            if len(row_data) == t_len: 
-                return row_data 
-            # 使用线性插值重采样 
-            x_old = np.linspace(0, 1, len(row_data)) 
-            x_new = np.linspace(0, 1, t_len) 
-            return np.interp(x_new, x_old, row_data) 
-    
-        # 对输入的列表进行重采样处理 
-        vis_v = [resample_row(row, target_len) for row in vis_v] 
-        vis_ic = [resample_row(row, target_len) for row in vis_ic] 
-        # ================================ 
-    
-        # 转换为numpy数组，确保数值类型统一
-        v_arr = np.array(vis_v)  # (N, 200)
-        ic_arr = np.array(vis_ic)  # (N, 200)
-    
-        # 1. 计算电压步长 dV（均匀采样假设下的近似）
-        dv = 0.0
-        if v_arr.shape[1] > 1:
-            dv = v_arr[:, 1] - v_arr[:, 0]  # (N,) - 每个样本的电压步长
-            dv = dv[:, np.newaxis]  # 扩展维度以支持广播 (N, 1)
-            dv = np.where(dv > 1e-6, dv, 0.0)  # 过滤零步长异常值
-    
-        # 2. 积分还原容量曲线 Q(v) = ∫ IC(v) dv（网格化累加近似）
-        # 关键修正：乘以电压步长dV，保证容量的物理量纲（Ah）正确
-        q_curve = np.cumsum(ic_arr * dv, axis=1)
-    
-        # === [动态自适应归一化] === 
-        
-        # 逻辑：找出这一批数据里"最大"的那个容量值。
-        # 因为训练数据里肯定包含"新电池"（SOH=1），所以这个 max 值
-        # 就约等于"满血电池在该窗口下的容量"。
-        # 使用 99.5% 分位数是为了剔除个别噪声异常值，比纯 max 更稳。
-        
-        batch_max_q = np.percentile(q_curve, 99.5)
-        
-        # 将其作为分母
-        # 加上 1e-6 是为了防止极少数情况下全0报错
-        scale_factor = max(float(batch_max_q), 1e-6)
-        
-        print(f"[Auto-Norm] 窗口满血容量约为: {scale_factor:.4f} Ah (原额定容量: {nominal_capacity} Ah)")
-        
-        # 执行归一化
-        # 结果：新电池 -> 1.0，老电池 -> 0.x
-        q_norm = q_curve / scale_factor
-        
-        # ========================================== 
-    
-        # 4. 物理意义截断（符合SOH的实际范围）
-        # 上限1.2兼容电池初期容量再生现象，下限0避免负容量异常
+        # 兼容旧缓存：如果没有 vis_q，报错提醒用户清缓存
+        if vis_q is None:
+            raise ValueError("缓存数据过旧，请删除 dataset/cache 文件夹后重试！我们需要 vis_q 数据。")
+
+        target_len = self.grid_size  # 200
+
+        # 1. 重采样 Q 曲线到 200 点
+        def resample_row(row_data, t_len):
+            if len(row_data) == 0: return np.zeros(t_len)
+            if len(row_data) == t_len: return row_data
+            x_old = np.linspace(0, 1, len(row_data))
+            x_new = np.linspace(0, 1, t_len)
+            return np.interp(x_new, x_old, row_data)
+
+        q_resampled = np.array([resample_row(row, target_len) for row in vis_q])
+
+        # 2. 核心：正确的归一化
+        # Q(Ah) / Nominal(Ah) = SOH-like curve (0~1.0)
+        if nominal_capacity is None or nominal_capacity <= 0:
+            nominal_capacity = 2.0  # 兜底
+
+        q_norm = q_resampled / nominal_capacity
+
+        # 3. 截断异常值
         q_norm = np.clip(q_norm, 0.0, 1.2)
-    
-        # 5. 构建单通道特征（适配CNN输入格式：NCHW）+ 异常值处理
+
+        # 4. 输出
         features = q_norm[:, np.newaxis, :]
-        features = np.nan_to_num(features, nan=0.0, posinf=1.2, neginf=0.0)
-    
         return features
 
     def _trim_distribution(self, X, y):
@@ -163,54 +127,55 @@ class UnifiedDataLoader:
 
     def _load_smart(self, file_path_or_dir):
         """
-        智能数据加载：自动识别文件类型（Excel/MAT）、数据集类型（CALCE/MIT/NASA）
-        复用 RobustDataInspector 的缓存逻辑，提升加载效率
-        :param file_path_or_dir: 数据文件路径或目录路径
-        :return: 加载的数据集列表 [{'name': 电池名, 'vis_v': 电压, 'vis_ic': IC, 'soh': SOH, 'nominal_capacity': 额定容量}, ...]
+        智能数据加载：支持递归搜索子目录
         """
         all_results = []
         import glob
 
-        # 统一处理：目录→文件列表，单文件→列表
+        files = []
         if os.path.isdir(file_path_or_dir):
-            # 扫描目录下所有Excel和MAT文件
-            files = glob.glob(os.path.join(file_path_or_dir, "*.xlsx")) + \
-                    glob.glob(os.path.join(file_path_or_dir, "*.mat"))
+            # 开启 recursive=True，寻找所有子目录下的文件
+            # 优先找 xlsx 和 mat
+            files.extend(glob.glob(os.path.join(file_path_or_dir, "**", "*.xlsx"), recursive=True))
+            files.extend(glob.glob(os.path.join(file_path_or_dir, "**", "*.mat"), recursive=True))
         else:
             files = [file_path_or_dir]
+            
+        # 去重（防止某些操作系统下重复）
+        files = sorted(list(set(files)))
+        
+        if not files:
+            print(f"[Warn] 在 {file_path_or_dir} 下未找到 .xlsx 或 .mat 文件")
+            return []
 
-        # 逐个加载文件
+        print(f"    -> 扫描到 {len(files)} 个文件，开始处理...")
+
         for f in files:
             fname = os.path.basename(f).lower()
+            # 过滤临时文件
+            if fname.startswith('~$'): continue
+            
             res = None
-
-            # 处理Excel文件（CALCE数据集/普通Excel）
-            if f.endswith('.xlsx'):
-                if 'calce' in fname or 'cx' in fname:
-                    res = self.inspector.load_with_cache(self.inspector.load_calce, f)
-                else:
-                    res = self.inspector.load_with_cache(self.inspector.load_excel, f)
-            # 处理MAT文件（MIT 2017/LFP 或 NASA/Oxford/NCM）
-            elif f.endswith('.mat'):
-                if 'mit' in fname or '2017' in fname:
-                    res = self.inspector.load_with_cache(self.inspector.load_mit, f)
+            try:
+                if f.endswith('.xlsx'):
+                    if 'calce' in fname or 'cx' in fname:
+                        # 现在 load_calce 支持单文件路径了！
+                        res = self.inspector.load_with_cache(self.inspector.load_calce, f)
+                    else:
+                        res = self.inspector.load_with_cache(self.inspector.load_excel, f)
+                elif f.endswith('.mat'):
+                    if 'mit' in fname or '2017' in fname:
+                        res = self.inspector.load_with_cache(self.inspector.load_mit, f)
+                    elif 'oxford' in fname:
+                        res = self.inspector.load_with_cache(self.inspector.load_oxford, f)
+                    else:
+                        res = self.inspector.load_with_cache(self.inspector.load_nasa, f)
                 
-                # === [核心修复] 必须显式判断 Oxford === 
-                elif 'oxford' in fname:
-                    res = self.inspector.load_with_cache(self.inspector.load_oxford, f)
-                
-                # 剩下的才当作 NASA 处理 
-                else:
-                    res = self.inspector.load_with_cache(self.inspector.load_nasa, f)
-
-            # 合并结果（支持返回列表/单字典）
-            if res:
-                # 注意：load_mit 和 load_oxford 返回的是列表 (list of dicts)
-                # load_calce 和 load_nasa 返回的是单个字典 (dict)
-                if isinstance(res, list):
-                    all_results.extend(res)
-                else:
-                    all_results.append(res)
+                if res:
+                    if isinstance(res, list): all_results.extend(res)
+                    else: all_results.append(res)
+            except Exception as e:
+                print(f"    [Skip] {fname}: {e}")
 
         return all_results
 
@@ -232,7 +197,7 @@ class UnifiedDataLoader:
         for res in all_results:
             # 读取额定容量（无则默认2.0 Ah，适配多数锂电池场景）
             c0 = res.get('nominal_capacity', 2.0)
-            feats = self._make_features(res['vis_v'], res['vis_ic'], c0)
+            feats = self._make_features(res['vis_v'], res['vis_ic'], c0, res.get('vis_q'))
             X_list.append(feats)
             y_list.append(res['soh'])
 
@@ -267,6 +232,10 @@ class UnifiedDataLoader:
         :param file_path_or_dir: 目标域数据路径/目录
         :return: 字典 {电池名: DataLoader (shuffle=False)}
         """
+        # 检查是否为CALCE数据集，如果是则使用分组逻辑
+        if 'calce' in file_path_or_dir.lower() or 'cx' in file_path_or_dir.lower():
+            return self._get_calce_target_loaders(file_path_or_dir)
+        
         print(f"\n[Target] 正在加载目标域数据: {file_path_or_dir}")
         loaders_dict = {}
         all_results = self._load_smart(file_path_or_dir)
@@ -278,8 +247,10 @@ class UnifiedDataLoader:
         for res in all_results:
             name = res['name']
             # 读取额定容量（无则默认2.0 Ah）
-            c0 = res.get('nominal_capacity', 2.0)
-            feats = self._make_features(res['vis_v'], res['vis_ic'], c0)
+            c0 = res.get('nominal_capacity')
+            if c0 is None:
+                raise ValueError(f"错误：电池 {name} 缺少额定容量信息，请删除 dataset/cache 后重试！")
+            feats = self._make_features(res['vis_v'], res['vis_ic'], c0, res.get('vis_q'))
 
             ds = BatteryDataset(feats, res['soh'])
             # 测试集不Shuffle、不丢弃最后一批（保证画图/评估完整）
@@ -294,6 +265,41 @@ class UnifiedDataLoader:
 
         return loaders_dict
 
+    def _get_calce_target_loaders(self, root_dir="./dataset/CALCE"):
+        """
+        [核心修复] 适配 CALCE/CX2_16/xxx.xlsx 结构
+        使用通用的分组加载方法，不再把CALCE的碎片文件当成独立电池
+        :param root_dir: CALCE数据根目录
+        :return: 字典 {电池ID: DataLoader}
+        """
+        print(f"\n[CALCE Target] 扫描目标域目录: {root_dir}")
+        
+        # 使用通用的分组加载方法
+        grouped_data = self._load_calce_data_grouped(root_dir)
+        
+        if not grouped_data:
+            raise ValueError(f"CALCE目标域数据加载失败：{root_dir} 无有效数据")
+
+        loaders_dict = {}
+        processed_count = 0
+
+        # 为每个电池组创建独立的DataLoader
+        for battery_id, (feats, labels) in grouped_data.items():
+            ds = BatteryDataset(feats, labels)
+            # 测试集不Shuffle、不丢弃最后一批（保证时序完整）
+            loader = DataLoader(
+                ds,
+                batch_size=self.config.BATCH_SIZE,
+                shuffle=False,
+                drop_last=False
+            )
+            loaders_dict[battery_id] = loader
+            processed_count += 1
+            print(f"  -> {battery_id} 加载完成: {len(ds)} 样本")
+
+        print(f"[CALCE Target] 加载完毕: 共 {processed_count} 个电池组")
+        return loaders_dict
+
     def get_train_target_loader(self, file_path_or_dir):
         """
         域自适应（DA）专用：获取目标域训练数据加载器
@@ -303,32 +309,51 @@ class UnifiedDataLoader:
         :return: DataLoader (shuffle=True)
         """
         print(f"\n[DA Target] 正在加载目标域训练数据 (混合模式): {file_path_or_dir}")
-        all_results = self._load_smart(file_path_or_dir)
-
-        if not all_results:
-            raise ValueError(f"目标域训练数据加载失败：{file_path_or_dir} 无有效数据")
-
-        # 合并所有目标域电池的特征和标签
-        X_list, y_list = [], []
-        for res in all_results:
-            # 修改前 
-            # c0 = res.get('nominal_capacity', 2.0) 
+        
+        # 检查是否为CALCE数据集，如果是则使用分组逻辑
+        if 'calce' in file_path_or_dir.lower() or 'cx' in file_path_or_dir.lower():
+            # 使用通用的分组加载方法
+            grouped_data = self._load_calce_data_grouped(file_path_or_dir)
             
-            # 修改后：严防死守 
-            c0 = res.get('nominal_capacity') 
-            if c0 is None: 
-                # 如果缓存里没有容量，说明缓存过期了，必须报错提醒用户清缓存 
-                raise ValueError(f"错误：数据集 {res['name']} 的缓存数据缺失 'nominal_capacity'！请立即删除 dataset/cache 文件夹并重试。") 
-            
-            # 顺便打印一下，让你放心你的算法生效了 
-            print(f"  -> {res['name']}: 使用动态计算容量 C0={c0:.4f} Ah")
-            
-            feats = self._make_features(res['vis_v'], res['vis_ic'], c0)
-            X_list.append(feats)
-            y_list.append(res['soh'])
+            if not grouped_data:
+                raise ValueError(f"CALCE目标域训练数据加载失败：{file_path_or_dir} 无有效数据")
 
-        X_all = np.concatenate(X_list, axis=0)
-        y_all = np.concatenate(y_list, axis=0)
+            # 合并所有电池组的数据
+            X_list, y_list = [], []
+            for battery_id, (feats, labels) in grouped_data.items():
+                X_list.append(feats)
+                y_list.append(labels)
+                print(f"  -> {battery_id}: {len(feats)} 样本")
+
+            X_all = np.concatenate(X_list, axis=0)
+            y_all = np.concatenate(y_list, axis=0)
+            
+        else:
+            # 其他数据集的原有逻辑
+            all_results = self._load_smart(file_path_or_dir)
+
+            if not all_results:
+                raise ValueError(f"目标域训练数据加载失败：{file_path_or_dir} 无有效数据")
+
+            # 合并所有目标域电池的特征和标签
+            X_list, y_list = [], []
+            for res in all_results:
+                # 严防死守：确保容量数据存在
+                c0 = res.get('nominal_capacity') 
+                if c0 is None: 
+                    # 如果缓存里没有容量，说明缓存过期了，必须报错提醒用户清缓存 
+                    raise ValueError(f"错误：数据集 {res['name']} 的缓存数据缺失 'nominal_capacity'！请立即删除 dataset/cache 文件夹并重试。") 
+                
+                # 顺便打印一下，让你放心你的算法生效了 
+                print(f"  -> {res['name']}: 使用动态计算容量 C0={c0:.4f} Ah")
+                
+                feats = self._make_features(res['vis_v'], res['vis_ic'], c0, res.get('vis_q'))
+                X_list.append(feats)
+                y_list.append(res['soh'])
+
+            X_all = np.concatenate(X_list, axis=0)
+            y_all = np.concatenate(y_list, axis=0)
+
         ds = BatteryDataset(X_all, y_all)
 
         # 防空Loader的drop_last逻辑
@@ -348,7 +373,115 @@ class UnifiedDataLoader:
         print(f"[DA Target] 加载完毕: {len(ds)} 样本 (已混洗，用于MMD/一致性训练)")
         return loader
 
+    def _load_calce_data_grouped(self, root_dir):
+        """
+        [带缓存修复版] 通用的CALCE数据分组加载逻辑
+        自动为每个电池组生成 .pkl 缓存，大幅加速二次运行
+        """
+        import pickle
+        import hashlib
 
+        grouped_data = {}
+
+        # 1. 准备缓存目录 (存放在 dataset/cache 下)
+        cache_dir = os.path.join(self.inspector.root_dir, "cache")
+        os.makedirs(cache_dir, exist_ok=True)
+
+        try:
+            # 扫描一级子文件夹 (例如: dataset/CALCE/CX2_16)
+            if not os.path.exists(root_dir):
+                print(f"    [Error] 路径不存在: {root_dir}")
+                return {}
+
+            with os.scandir(root_dir) as entries:
+                for entry in entries:
+                    # 只处理文件夹，且名字包含 CX 或 calce
+                    if entry.is_dir() and (entry.name.startswith('CX') or 'calce' in entry.name.lower()):
+                        battery_id = entry.name
+                        battery_dir = entry.path
+
+                        # =================================================
+                        # 核心缓存逻辑 Start
+                        # =================================================
+
+                        # A. 生成唯一缓存文件名
+                        # 使用 "calce_group_" + 电池名 + 文件夹路径的MD5哈希
+                        # 这样即使不同文件夹有同名电池，也不会冲突
+                        dir_hash = hashlib.md5(battery_dir.encode()).hexdigest()[:8]
+                        cache_filename = f"calce_group_{battery_id}_{dir_hash}.pkl"
+                        cache_path = os.path.join(cache_dir, cache_filename)
+
+                        # B. 尝试读取缓存
+                        if os.path.exists(cache_path):
+                            try:
+                                with open(cache_path, 'rb') as f:
+                                    # 缓存内容: (feats, labels) 元组
+                                    cached_data = pickle.load(f)
+
+                                    # 简单校验数据有效性
+                                    if cached_data and len(cached_data) == 2 and len(cached_data[0]) > 0:
+                                        grouped_data[battery_id] = cached_data
+                                        print(f"    [Cache] 命中CALCE缓存: {battery_id} ({len(cached_data[1])} 样本)")
+                                        continue  # 跳过后续处理，直接下一个电池
+                                    else:
+                                        print(f"    [Warn] 缓存损坏或为空，重新计算: {battery_id}")
+                            except Exception as e:
+                                print(f"    [Warn] 读取缓存失败 ({str(e)}), 重新计算...")
+
+                        # =================================================
+                        # 缓存未命中：执行原始处理逻辑
+                        # =================================================
+
+                        print(f"    -> 正在处理电池组 (无缓存): {battery_id}")
+
+                        xlsx_files = glob.glob(os.path.join(battery_dir, "*.xlsx"))
+                        if not xlsx_files:
+                            print(f"      [Warn] {battery_id} 下无xlsx文件")
+                            continue
+
+                        try:
+                            # 1. 调用 check_data.py 的核心解析逻辑
+                            battery_data = self.inspector.inspect_calce_group(battery_id, xlsx_files)
+
+                            if battery_data is None:
+                                continue
+
+                            # 2. 提取特征 (注意：这里会调用修正后的 anchored _make_features)
+                            c0 = battery_data.get('nominal_capacity', 2.0)
+                            feats = self._make_features(
+                                battery_data.get('vis_v', []),
+                                battery_data.get('vis_ic', []),
+                                c0,
+                                battery_data.get('vis_q')
+                            )
+                            labels = battery_data.get('soh', [])
+
+                            # 3. 校验并保存
+                            if len(feats) > 0 and len(labels) > 0:
+                                # 确保长度对齐
+                                min_len = min(len(feats), len(labels))
+                                final_data = (feats[:min_len], labels[:min_len])
+
+                                grouped_data[battery_id] = final_data
+
+                                # C. 写入缓存 (关键步骤)
+                                try:
+                                    with open(cache_path, 'wb') as f:
+                                        pickle.dump(final_data, f)
+                                    print(f"      OK: {battery_id} -> 已生成缓存 ({min_len} 样本)")
+                                except Exception as e:
+                                    print(f"      [Warn] 缓存写入失败: {e}")
+
+                        except Exception as e:
+                            print(f"      [Error] {battery_id} 处理崩溃: {str(e)[:100]}")
+                            # import traceback
+                            # traceback.print_exc()
+                            continue
+
+        except Exception as e:
+            print(f"    [Error] 扫描目录失败: {str(e)}")
+
+        return grouped_data
 # ==========================================
 # 测试代码（验证加载器功能）
 # ==========================================
@@ -387,3 +520,5 @@ if __name__ == "__main__":
         print(f"\n测试3 - DA目标域Batch形状: 特征={x.shape}, 标签={y.shape}")
     except Exception as e:
         print(f"\n测试3 - DA目标域加载失败: {e}")
+
+

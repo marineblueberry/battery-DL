@@ -8,7 +8,7 @@ class Config:
     # 模型参数
     NUM_MODELS = 1  # 集成模型数量
     BATCH_SIZE = 64  # 减小批次大小
-    LEARNING_RATE = 0.0005  # 降低学习率
+    LEARNING_RATE = 0.0001  # 降低学习率
     NUM_EPOCHS = 200
     MIN_EPOCHS = 500
 
@@ -84,20 +84,34 @@ class Config:
     RECON_LOSS_WEIGHT = 0.1  # 重构损失权重
     DERIVATIVE_LOSS_WEIGHT = 0.05  # 导数约束权重
 
-    LAMBDA_SUP = 1.0  # (自测时是100，跨域建议降到10~50)
+    TRAINING_MODE = 'general'
+
+    LAMBDA_SUP = 5.0  # (自测时是100，跨域建议降到10~50)
 
     # 2. 域适应损失 (MMD)：开启！
     # 这是拉近两个域距离的关键。权重 0.5 比较适中。
-    LAMBDA_MMD = 5
+    LAMBDA_MMD = 1
 
     # 3. 一致性损失 (Consistency)：开启！
     # 强迫模型对加了噪声的目标域数据输出一致的结果。
-    LAMBDA_CONS = 1.0
+    LAMBDA_CONS = 0.1
 
     # 4. 物理/导数约束：辅助
     # 在没有 Label 的情况下，物理约束能防止预测曲线"飞上天"
-    LAMBDA_DERIV = 1.0  # 导数约束（形状控制）
-    LAMBDA_PHY = 1  # 物理单调性（防震荡，给一点点）
+    # === [实验控制核心] 导数约束策略 ===
+    # 选项:
+    # 'none'    -> Group A: 完全不加导数约束 (Baseline)
+    # 'static'  -> Group B: 全局施加导数约束 (传统做法)
+    # 'dynamic' -> Group C: 仅在低SOH施加约束 (本文创新点)
+    DERIV_STRATEGY = 'dynamic'
+
+    # 导数损失的权重
+    LAMBDA_DERIV = 0.05
+
+    # 动态策略的阈值 (SOH < 0.92 时认为进入非线性区，开启约束)
+    DERIV_THRESHOLD = 0.92
+
+    LAMBDA_PHY = 0.1  # 物理单调性（防震荡，给一点点）
     LAMBDA_RECON = 0.1  # 重构损失（辅助特征提取）
 
     # 调试模式：打印详细 Loss 组成

@@ -30,6 +30,70 @@ class GaussianSmoothing(nn.Module):
         return F.conv1d(x, self.weight, padding=self.padding, groups=self.groups)
 
 
+class SoftPeakLoss(nn.Module):
+    def __init__(self, device, grid_size=200, beta=10.0):
+        """
+        :param beta: 温度系数。Beta 越大，聚焦越准（越像 max）；Beta 越小，越平滑（越抗噪）。推荐 100。
+        """
+        super(SoftPeakLoss, self).__init__()
+        self.device = device
+        self.beta = beta
+        # 生成坐标轴 [0, 1/200, 2/200, ..., 1.0]
+        self.indices = torch.linspace(0, 1, grid_size).to(device)
+        
+        # === 边缘抑制掩码 ===
+        # 不动电压区间，但我们知道物理上 IC 峰绝不会出现在刚开始(0-5)或刚结束(195-200)
+        # 用这个 mask 把首尾的伪影（特别是 4.2V 那里）压死
+        self.mask = torch.ones(grid_size).to(device)
+        self.mask[:10] = 0   # 忽略前 10 个点
+        self.mask[-10:] = 0  # 忽略后 10 个点 (完美避开 4.2V 伪影)
+
+    def get_peak_features(self, x):
+        """
+        输入: (Batch, 1, 200)
+        输出: (Position_Expectation, Height_Expectation)
+        """
+        # 1. 预处理：去掉负值 (IC 峰通常是正的) 并应用边缘掩码
+        x_masked = F.relu(x) * self.mask.view(1, 1, -1)
+        
+        # 2. 计算 Softmax 概率分布
+        # (Batch, 1, 200)
+        # beta 用于放大峰值差异，让 softmax 更尖锐
+        weights = F.softmax(x_masked * self.beta, dim=-1)
+        
+        # 3. 计算位置 (重心) -> 可导！
+        # sum( p_i * index_i )
+        pos_expectation = torch.sum(weights * self.indices.view(1, 1, -1), dim=-1)
+        
+        # 4. 计算高度 (期望高度) -> 可导！
+        # sum( p_i * value_i )
+        height_expectation = torch.sum(weights * x_masked, dim=-1)
+        
+        return pos_expectation, height_expectation
+
+    def forward(self, pred_ic, true_ic):
+        # 获取真实值的特征 (不需要梯度，但用同样的方法提取最稳健)
+        with torch.no_grad():
+            true_pos, true_height = self.get_peak_features(true_ic)
+
+
+            
+        # 获取预测值的特征 (需要梯度)
+        pred_pos, pred_height = self.get_peak_features(pred_ic)
+        if np.random.rand() < 0.01:  # 随机抽样打印，别刷屏
+            print(f"\n[Debug] True Pos: {true_pos[0].item():.4f} | Pred Pos: {pred_pos[0].item():.4f}")
+
+        # === Loss 计算 ===
+        # 1. 位置 Loss (最重要的 SOH 特征：峰位左移)
+        loss_pos = F.mse_loss(pred_pos, true_pos)
+        
+        # 2. 高度 Loss (次要特征)
+        loss_height = F.mse_loss(pred_height, true_height)
+        
+        # 权重建议：位置极其重要，高度容易受噪声影响，给小一点
+        return 10.0 * loss_pos + 1.0 * loss_height
+
+
 # ==========================================
 # 在 trainer.py 中替换原有的 mmd_loss
 # ==========================================
@@ -115,6 +179,7 @@ class MeanTeacherTrainer:
 
         # 初始化时 Teacher 权重 = Student 权重
         self.teacher.load_state_dict(self.student.state_dict())
+        self.peak_loss_fn = SoftPeakLoss(self.device).to(self.device)
 
         # Teacher 不需要梯度 (只通过 EMA 更新)
         for param in self.teacher.parameters():
@@ -244,9 +309,33 @@ class MeanTeacherTrainer:
             with torch.no_grad():
                 teacher_tgt_pred = self.teacher(tgt_data_teacher)
 
-            # ===== 模块化 Loss 计算 =====
-            # 1. 监督损失（源域SOH预测）
-            loss_sup = nn.MSELoss()(student_src_pred, src_label)
+            # ===== 模块化 Loss 计算 (修复版) =====
+            
+            # 0. 准备掩码 (Masking Logic)
+            # src_label 形状通常是 (B, 1)
+            if self.config.TRAINING_MODE == 'expert':
+                # [专家模式]：只关注 SOH < 0.92 的困难样本
+                # 对于 SOH > 0.92 的样本，权重设为 0 (完全忽略)
+                # 这样模型就会被迫专注于解决低 SOH 的非线性问题
+                mask = (src_label < 0.92).float()
+                
+                # 如果一个 Batch 里全是高 SOH 数据，防止除以 0
+                if mask.sum() == 0:
+                    mask_valid = False
+                else:
+                    mask_valid = True
+            else:
+                # [通用模式]：关注所有数据
+                mask = torch.ones_like(src_label)
+                mask_valid = True
+
+            # 1. 监督损失 (应用 Mask)
+            # 使用 reduction='none' 获取每个样本的 loss，然后乘以 mask
+            raw_loss_sup = nn.MSELoss(reduction='none')(student_src_pred, src_label)
+            if mask_valid:
+                loss_sup = (raw_loss_sup * mask).sum() / (mask.sum() + 1e-6)
+            else:
+                loss_sup = torch.tensor(0.0, device=self.device)
 
             # 2. 一致性损失（Student/Teacher目标域预测对齐）
             loss_cons = nn.MSELoss()(student_tgt_pred, teacher_tgt_pred)
@@ -254,8 +343,11 @@ class MeanTeacherTrainer:
             # 3. 域适应损失（MMD：源/目标域特征分布对齐）
             loss_mmd = mmd_loss(student_src_features, student_tgt_features)
 
-            # 4. [修改] 物理约束（旧的删掉）
-            loss_phy = monotonicity_loss(student_src_pred, src_label)
+            # 4. 物理约束（应用 Mask）
+            if mask_valid:
+                loss_phy = monotonicity_loss(student_src_pred * mask, src_label * mask)
+            else:
+                loss_phy = torch.tensor(0.0, device=self.device)
 
             # 5. 重构损失（Q曲线重构）
             # 现在的 true_input 就是 Q 曲线 (B, 200)
@@ -266,48 +358,63 @@ class MeanTeacherTrainer:
                 
             loss_recon = nn.MSELoss()(student_src_recon, true_input)
 
-            # 6. [核心] 导数约束损失（Implicit IC Loss）
-            # [修改前] 硬导数约束 
-            # pred_ic = torch.diff(student_src_recon, dim=-1) 
-            # true_ic = torch.diff(true_input, dim=-1) 
-            # loss_deriv = nn.MSELoss()(pred_ic, true_ic) 
-            
-            # [修改后] 软导数约束 (Soft Derivative Constraint)
-            # 先对预测曲线和真实曲线做高斯模糊，滤除毛刺，只保留峰值结构
-            # 需要将数据转换为 (B, 1, L) 格式用于卷积
-            # 检查数据形状并正确重塑
-            if len(student_src_recon.shape) == 2:
-                # 如果形状是 (B, 200)，需要添加通道维度
-                student_src_recon_reshaped = student_src_recon.unsqueeze(1)  # (B, 1, 200)
-            else:
-                # 如果形状已经是 (B, 1, 200)，直接使用
-                student_src_recon_reshaped = student_src_recon
-            
-            if len(true_input.shape) == 2:
-                # 如果形状是 (B, 200)，需要添加通道维度
-                true_input_reshaped = true_input.unsqueeze(1)  # (B, 1, 200)
-            else:
-                # 如果形状已经是 (B, 1, 200)，直接使用
-                true_input_reshaped = true_input
-            
-            # 调试：打印形状信息
-            if epoch == 0 and batch_idx == 0 and self.config.DEBUG_LOSS_DETAILS:
-                print(f"[Debug] student_src_recon shape: {student_src_recon.shape}")
-                print(f"[Debug] true_input shape: {true_input.shape}")
-                print(f"[Debug] student_src_recon_reshaped shape: {student_src_recon_reshaped.shape}")
-                print(f"[Debug] true_input_reshaped shape: {true_input_reshaped.shape}")
-            
-            smooth_pred = self.smoother(student_src_recon_reshaped)
-            smooth_true = self.smoother(true_input_reshaped)
-            
-            # 再计算导数 (IC)
-            pred_ic_smooth = torch.diff(smooth_pred, dim=-1)
-            true_ic_smooth = torch.diff(smooth_true, dim=-1)
-            
-            # 让模型去拟合"平滑后"的 IC，这样它就不会对噪声过敏了
-            loss_deriv = nn.MSELoss()(pred_ic_smooth, true_ic_smooth)
+            # ====================================================
+            # 6. 导数约束损失 (使用SoftPeakLoss替代原来的MSE)
+            # ====================================================
+            strategy = self.config.DERIV_STRATEGY
 
-            # ===== 总 Loss 加权求和（模块化+动态权重）=====
+            # 如果策略是 'none'，直接为 0
+            if strategy == 'none':
+                loss_deriv = torch.tensor(0.0, device=self.device)
+            
+            else:
+                # 只有 static 或 dynamic 模式才需要计算导数
+                
+                # A. 预处理：高斯平滑 + 差分计算 IC
+                # ------------------------------------------------
+                if len(student_src_recon.shape) == 2:
+                    student_src_recon_reshaped = student_src_recon.unsqueeze(1)
+                else:
+                    student_src_recon_reshaped = student_src_recon
+                
+                if len(true_input.shape) == 2:
+                    true_input_reshaped = true_input.unsqueeze(1)
+                else:
+                    true_input_reshaped = true_input
+                
+                smooth_pred = self.smoother(student_src_recon_reshaped)
+                smooth_true = self.smoother(true_input_reshaped)
+
+                # 使用 prepend 参数，复制第一个元素填充，保持长度为 200
+                # 物理含义：假设第0个时刻的导数为0 (因为 diff(x[0], x[0]) = 0)
+                pred_ic = torch.diff(smooth_pred, dim=-1, prepend=smooth_pred[:, :, :1])
+                true_ic = torch.diff(smooth_true, dim=-1, prepend=smooth_true[:, :, :1])
+
+                # B. 生成 Mask (控制哪些样本参与 Loss 计算)
+                # ------------------------------------------------
+                if strategy == 'dynamic':
+                    # [Dynamic模式]: 仅 SOH < 0.92 的样本参与
+                    # 解释: 高 SOH 时 IC 变化微小，强制约束会引入噪声
+                    mask_deriv = (src_label < self.config.DERIV_THRESHOLD).float()
+                else:
+                    # [Static模式]: 所有样本都参与
+                    mask_deriv = torch.ones_like(src_label)
+
+                # 使用进阶的 SoftPeakLoss
+                loss_deriv = self.peak_loss_fn(pred_ic, true_ic)
+                
+                # 如果是 dynamic 策略，依然乘上 mask (只对低 SOH 生效)
+                if strategy == 'dynamic':
+                    # mask_deriv 是 (B, 1)，loss_deriv 是标量，需要广播或者加权平均
+                    # 简单做法：按有效样本比例缩放loss
+                    valid_ratio = mask_deriv.sum() / (mask_deriv.shape[0] + 1e-6)
+                    loss_deriv = loss_deriv * valid_ratio
+
+            # ====================================================
+            # End of 导数逻辑
+            # ====================================================
+
+            # ===== 总 Loss 加权求和 =====
             final_loss = (
                     self.config.LAMBDA_SUP * loss_sup +
                     self.config.LAMBDA_CONS * loss_cons * consistency_weight +
@@ -317,8 +424,14 @@ class MeanTeacherTrainer:
                     self.config.LAMBDA_DERIV * loss_deriv
             )
 
-            # ===== 反向传播与优化（复用）=====
+            # ===== 反向传播与优化（修改这里）=====
+            self.optimizer.zero_grad()
             final_loss.backward()
+            
+            # 【新增】梯度裁剪：防止梯度爆炸导致权重变成 NaN
+            # max_norm 一般设为 1.0 或 5.0
+            torch.nn.utils.clip_grad_norm_(self.student.parameters(), max_norm=1.0)
+            
             self.optimizer.step()
             # 更新Teacher EMA权重
             self.update_ema_variables(self.config.EMA_DECAY)
